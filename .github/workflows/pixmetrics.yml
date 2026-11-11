@@ -15,7 +15,7 @@ jobs:
           - os: macos-latest      # Apple Silicon
             target: aarch64-apple-darwin
             exe: pixmetrics
-          - os: macos-13          # Intel
+          - os: macos-15-intel    # Intel (macos-13 was retired: jobs stayed queued forever)
             target: x86_64-apple-darwin
             exe: pixmetrics
           - os: windows-latest
