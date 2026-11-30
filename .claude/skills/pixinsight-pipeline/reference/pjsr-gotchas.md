@@ -268,3 +268,7 @@ Scenarios on a fresh PI+watcher: T1 (open 60 MP via open_image, idle, gc()) → 
   `Image.MAD()` is the raw (unscaled) median absolute deviation.
 - `FileFormatInstance.writeImage(img)` without a description wrote a Float32 view as UInt16 — to export a float
   copy, assign into a 32-bit `ImageWindow` and `saveAs(path, false, false, false, false)`.
+- Process constants (2026-11-30, PR #8 by Az0te): the MCP tool `describe_process` lists the real constants and default parameters of an installed process (V8: constants on the constructor, `IntegerResample.Average`). Use it instead of guessing enum names. Verified on PI 1.9.5 (macOS) and 1.9.6 (Windows), no crash.
+- MCP `run_pixelmath` (PR #7 by Az0te) now errors when an in-place PixelMath leaves the image unchanged (undeclared symbol, `pow()`, identity) or `executeOn()` returns false; pass `allowNoChange: true` when that is intended. The agent pipeline's own PixelMath tools do not go through this handler.
+- Watcher pause (PR #6 by Az0te): a `pause` file in the bridge folder holds queued commands until it is removed (scripts/windows/mcp-pause.bat / mcp-resume.bat); a stale pause is cleared at watcher start.
+- XISF sub-blocks: PixInsight 1.9.6 compresses blocks > 4 MiB as independent sub-blocks (`subblocks="c,u:..."`); 1.9.5 on macOS writes one block. pixmetrics decodes both (fixed 2026-11-30, issue #5).

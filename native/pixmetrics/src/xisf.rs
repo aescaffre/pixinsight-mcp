@@ -36,13 +36,7 @@ fn unshuffle(data: &[u8], item: usize) -> Vec<u8> {
     out
 }
 
-fn decompress(codec_spec: &str, raw: &[u8], sample_bytes: usize) -> Result<Vec<u8>, String> {
-    // compression="codec:uncompressed-size[:item-size]"
-    let parts: Vec<&str> = codec_spec.split(':').collect();
-    let codec = parts[0];
-    let usize_ = parts.get(1).and_then(|s| s.parse::<usize>().ok()).ok_or("bad compression attribute")?;
-    let item = parts.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(sample_bytes);
-    let (base, shuffled) = match codec.strip_suffix("+sh") { Some(b) => (b, true), None => (codec, false) };
+fn decode_one(base: &str, codec: &str, raw: &[u8], usize_: usize) -> Result<Vec<u8>, String> {
     let out = match base {
         "zlib" => miniz_oxide::inflate::decompress_to_vec_zlib(raw).map_err(|e| format!("zlib: {e:?}"))?,
         "lz4" | "lz4hc" => lz4_flex::block::decompress(raw, usize_).map_err(|e| format!("lz4: {e}"))?,
@@ -55,6 +49,35 @@ fn decompress(codec_spec: &str, raw: &[u8], sample_bytes: usize) -> Result<Vec<u
         _ => return err(format!("unsupported compression {codec}")),
     };
     if out.len() != usize_ { return err(format!("{codec}: got {} bytes, expected {usize_}", out.len())); }
+    Ok(out)
+}
+
+/// compression="codec:uncompressed-size[:item-size]"; subblocks="c1,u1:c2,u2:..." (PixInsight compresses blocks
+/// larger than 4 MiB as independent sub-blocks, concatenated; byte shuffling applies to the whole block, so it is
+/// undone after the sub-blocks are joined). Reported by Rafael Vidal (Az0te), issue #5, on PixInsight 1.9.6.
+fn decompress(codec_spec: &str, subblocks: Option<&str>, raw: &[u8], sample_bytes: usize) -> Result<Vec<u8>, String> {
+    let parts: Vec<&str> = codec_spec.split(':').collect();
+    let codec = parts[0];
+    let usize_ = parts.get(1).and_then(|s| s.parse::<usize>().ok()).ok_or("bad compression attribute")?;
+    let item = parts.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(sample_bytes);
+    let (base, shuffled) = match codec.strip_suffix("+sh") { Some(b) => (b, true), None => (codec, false) };
+    let out = match subblocks.map(str::trim).filter(|s| !s.is_empty()) {
+        None => decode_one(base, codec, raw, usize_)?,
+        Some(sb) => {
+            let mut out = Vec::with_capacity(usize_);
+            let mut pos = 0usize;
+            for (i, blk) in sb.split(':').enumerate() {
+                let (c, u) = blk.split_once(',').ok_or("bad subblocks attribute")?;
+                let c: usize = c.trim().parse().map_err(|_| "bad subblocks attribute")?;
+                let u: usize = u.trim().parse().map_err(|_| "bad subblocks attribute")?;
+                if pos + c > raw.len() { return err(format!("{codec}: sub-block {i} exceeds the data block")); }
+                out.extend_from_slice(&decode_one(base, codec, &raw[pos..pos + c], u)?);
+                pos += c;
+            }
+            if out.len() != usize_ { return err(format!("{codec}: sub-blocks give {} bytes, expected {usize_}", out.len())); }
+            out
+        }
+    };
     Ok(if shuffled { unshuffle(&out, item) } else { out })
 }
 
@@ -108,7 +131,7 @@ pub fn read(path: &str, index: usize) -> Result<(Image, XisfInfo), String> {
         }
         other => return err(format!("unsupported location {other}")),
     };
-    let bytes = match img.attribute("compression") { Some(cs) => decompress(cs, &raw, sb)?, None => raw };
+    let bytes = match img.attribute("compression") { Some(cs) => decompress(cs, img.attribute("subblocks"), &raw, sb)?, None => raw };
     let n = w * h * c;
     if bytes.len() < n * sb { return err(format!("data block too short: {} < {}", bytes.len(), n * sb)); }
     // bounds for float images (PixInsight default [0,1]); integer images are normalised by their range.
@@ -169,5 +192,43 @@ mod tests {
         assert_eq!((info.w, info.h, info.c), (7, 5, 3));
         assert_eq!(back.ch, img.ch);
         let _ = std::fs::remove_file(p);
+    }
+    // PixInsight 1.9.6 compresses blocks > 4 MiB as independent sub-blocks (subblocks="c,u:c,u:..."); shuffling
+    // covers the whole block. Issue #5 (Az0te): only the first sub-block used to be decoded.
+    fn zstd_raw_frame(data: &[u8]) -> Vec<u8> {
+        // valid zstd frame made of RAW blocks (ruzstd is decode-only): magic, FHD 0, window 16 MiB, blocks
+        let mut v = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x70];
+        let chunks: Vec<&[u8]> = data.chunks(100_000).collect();
+        for (i, c) in chunks.iter().enumerate() {
+            let hdr = ((c.len() as u32) << 3) | (if i + 1 == chunks.len() { 1 } else { 0 });
+            v.extend_from_slice(&hdr.to_le_bytes()[..3]); v.extend_from_slice(c);
+        }
+        v
+    }
+    #[test]
+    fn subblocks_all_codecs() {
+        let item = 4usize;
+        let orig: Vec<u8> = (0..3 * 250_000u32).flat_map(|i| ((i % 977) as f32 / 977.0).to_le_bytes()).collect();
+        for shuffled in [false, true] {
+            let data = if shuffled {
+                let n = orig.len() / item; let mut sh = vec![0u8; orig.len()];
+                for i in 0..n { for j in 0..item { sh[j * n + i] = orig[i * item + j]; } }
+                sh
+            } else { orig.clone() };
+            let parts: Vec<&[u8]> = data.chunks(1_000_003).collect();
+            for codec in ["zlib", "lz4", "zstd"] {
+                let comp: Vec<Vec<u8>> = parts.iter().map(|p| match codec {
+                    "zlib" => miniz_oxide::deflate::compress_to_vec_zlib(p, 6),
+                    "lz4" => lz4_flex::block::compress(p),
+                    _ => zstd_raw_frame(p),
+                }).collect();
+                let sub = comp.iter().zip(&parts).map(|(c, u)| format!("{},{}", c.len(), u.len())).collect::<Vec<_>>().join(":");
+                let raw: Vec<u8> = comp.concat();
+                let spec = format!("{codec}{}:{}:{item}", if shuffled { "+sh" } else { "" }, orig.len());
+                assert_eq!(decompress(&spec, Some(&sub), &raw, item).unwrap(), orig, "{spec}");
+                // without the sub-block table the old single-block path fails cleanly
+                assert!(decompress(&spec, None, &raw, item).is_err(), "{spec} single-block");
+            }
+        }
     }
 }
