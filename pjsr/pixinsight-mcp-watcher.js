@@ -937,6 +937,14 @@ function runWatcher() {
    // abortEnabled is true; suggested by Az0te, issue #5).
    try { console.abortEnabled = true; } catch (eAb) {}
 
+   // Pause: while this sentinel file exists, no command is executed (they stay queued
+   // in commands/ and run on resume). PixInsight stays usable. A pause left over from a
+   // previous session is cleared at start so the watcher never comes up silently paused.
+   // scripts/windows/mcp-pause.bat / mcp-resume.bat create and delete it.
+   var PAUSE_FILE = BRIDGE_DIR + "/pause";
+   try { if (File.exists(PAUSE_FILE)) File.remove(PAUSE_FILE); } catch (eP) {}
+   var wasPaused = false;
+
    // Latched (2026-11-11, reported by Az0te in issue #5): the signal file is removed on first sight, so an inner wait
    // loop used to consume it and the outer loop never stopped. Once seen, every later call returns true.
    var _shutdownLatched = false;
@@ -961,6 +969,30 @@ function runWatcher() {
       if (shouldShutdown()) {
          console.warningln("[MCP Watcher] Shutdown requested. Stopping.");
          break;
+      }
+
+      // Paused: keep the UI responsive and the shutdown check alive, run nothing.
+      if (File.exists(PAUSE_FILE)) {
+         if (!wasPaused) {
+            console.warningln("[MCP Watcher] Paused. Delete " + PAUSE_FILE + " (or run mcp-resume.bat) to resume.");
+            wasPaused = true;
+         }
+         // A shutdown seen here stops the main loop right away (shouldShutdown() is latched, so the
+         // top-of-loop check would also catch it on the next pass).
+         var pEnd = Date.now() + 200, pStop = false;
+         do {
+            System.msleep(10); CoreApplication.processEvents();
+            if (shouldShutdown()) { pStop = true; break; }
+         } while (Date.now() < pEnd);
+         if (pStop) {
+            console.warningln("[MCP Watcher] Shutdown requested while paused. Stopping.");
+            break;
+         }
+         continue;
+      }
+      if (wasPaused) {
+         console.noteln("[MCP Watcher] Resumed.");
+         wasPaused = false;
       }
 
       var processed = processNextCommand();
