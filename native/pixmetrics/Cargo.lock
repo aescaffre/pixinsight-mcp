@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "pixmetrics"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "jpeg-decoder",
  "lz4_flex",

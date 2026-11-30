@@ -1,6 +1,6 @@
 [package]
 name = "pixmetrics"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 description = "Native image metrics for pixinsight-mcp: XISF reader + quality-gate measurements (macOS, Windows, Linux)"
 license = "MIT"
